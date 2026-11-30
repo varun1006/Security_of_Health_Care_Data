@@ -1,69 +1,40 @@
+require("dotenv").config();
 const express = require("express");
 const app = express();
 const path = require("path");
-const ejs = require("ejs");
 const nodemailer = require("nodemailer");
-const dotenv = require("dotenv");
 const bodyParser = require("body-parser");
-const mongoose = require("mongoose");
 const session = require("express-session");
-const Grid = require("gridfs-stream");
 const multer = require("multer");
-const { GridFsStorage } = require("multer-gridfs-storage");
 const crypto = require("crypto");
+const bcrypt = require("bcrypt");
 const bson = require("bson");
 const Admzip = require("adm-zip");
 const moment = require("moment");
 const { spawn } = require("child_process");
 const fs = require("fs");
-////
+const { sha256File, verifyStoredFile } = require("./utils/fileHash");
+const { hasMongoOperator, generateOtp, generateToken, generateTempPassword } = require("./utils/security");
 require("./DB/conn");
-const conn = mongoose.connection;
-let gfs;
-conn.once("open", () => {
-  gfs = Grid(conn.db, mongoose.mongo);
-  gfs.collection("uploads");
-});
 
-// const storage=new GridFsStorage({
-//     url:dotenv.config().parsed.DB_URL,
-//     file:(req,file)=>{
-//         return new Promise((resolve,reject)=>{
-//             crypto.randomBytes(16,(err,buf)=>{
-//                 if(err){
-//                     return reject(err);
-//                 }
-//                 const filename=buf.toString("hex") + path.extname(file.originalname);
-//                 // console.log(req.session.user);
-//                 // console.log(file.originalname);
-//                 const userId=new bson.ObjectId(req.session.user);
-//                 const fileInfo={
-//                     filename:filename,
-//                     bucketName:'uploads',
-//                     metadata:{
-//                         userId:userId,
-//                         originalName:file.originalname
-//                     }
-//                 };
-//                 resolve(fileInfo);
-//             });
-//         });
-//     }
-// });
+const BCRYPT_ROUNDS = 10;
+const MAX_OTP_ATTEMPTS = 5;
+const MIN_PASSWORD_LENGTH = 8;
+
+// Uploaded files are stored on local disk (multer.diskStorage). GridFS is a planned improvement.
+const UPLOAD_DIR = path.join(__dirname, "../uploads");
+fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+
 const storage = multer.diskStorage({
   destination: function (req, file, cb) {
-    cb(null, "./uploads");
+    cb(null, UPLOAD_DIR);
   },
   filename: function (req, file, cb) {
-    // console.log(req.session.user);
-    // console.log(file.originalname);
-    const userId = new bson.ObjectId(req.session.user);
     crypto.randomBytes(16, (err, buf) => {
       if (err) {
-        return reject(err);
+        return cb(err);
       }
-      const filename = buf.toString("hex") + path.extname(file.originalname);
-      cb(null, filename);
+      cb(null, buf.toString("hex") + path.extname(file.originalname));
     });
   },
 });
@@ -73,19 +44,30 @@ const upload = multer({ storage });
 const PORT = process.env.PORT || 3000;
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));
+// Reject NoSQL-injection attempts such as  email[$ne]=x  before any route sees them.
+app.use((req, res, next) => {
+  if (hasMongoOperator(req.body) || hasMongoOperator(req.query)) {
+    return res.status(400).send("Bad request");
+  }
+  next();
+});
 // app.use(methodOverride('_method'));
 
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
+if (!process.env.SESSION_SECRET && require.main === module) {
+  console.warn("SESSION_SECRET is not set: using a random one, so sessions reset on every restart.");
+}
 app.use(
   session({
-    secret: "ITS VERY SECRET",
+    secret: SESSION_SECRET,
     resave: false,
-    saveUninitialized: true,
-    cookie: { maxAge: 600000 },
+    saveUninitialized: false,
+    cookie: { maxAge: 600000, httpOnly: true, sameSite: "lax" },
   })
 );
 app.use((req, res, next) => {
   if (req.session.isAuthenticated && req.session.cookie.expires < new Date()) {
-    req.session.destroy(() => {
+    return req.session.destroy(() => {
       return res.redirect("/login?msg=Session+expired!!");
     });
   }
@@ -99,8 +81,8 @@ let transporter = nodemailer.createTransport({
   secure: false,
   requireTLS: true,
   auth: {
-    user: dotenv.config().parsed.EMAIL,
-    pass: dotenv.config().parsed.PASSWORD,
+    user: process.env.EMAIL,
+    pass: process.env.PASSWORD,
   },
 });
 
@@ -112,10 +94,22 @@ const UserOTP = require("./models/UserOTP");
 const uploadFile = require("./models/uploadFile");
 const Request = require("./models/request");
 const Keypair = require("./models/keypair");
-const { gridbucket } = require("./DB/conn");
-const e = require("express");
 //Models IMPORT END
 let msg = "";
+
+// Route guards
+function requireLogin(req, res, next) {
+  if (!req.session.isAuthenticated) {
+    return res.redirect("/login");
+  }
+  next();
+}
+function requireAdmin(req, res, next) {
+  if (!(req.session.isAuthenticated && req.session.isAdmin)) {
+    return res.redirect("/login");
+  }
+  next();
+}
 // console.log(path.join(__dirname,"../public"));
 const static_path = path.join(__dirname, "../public");
 app.use(express.static(static_path));
@@ -141,7 +135,7 @@ app.get("/adminDashboard", async (req, res) => {
     const doctors = await User.find({ isDoctor: true });
     const patients = await User.find({ isDoctor: false });
     msg = req.query.msg || "";
-    return res.render("adminDashboard.ejs", { doctors,msg,patients});
+    return res.render("admindashboard.ejs", { doctors,msg,patients});
   } else {
     return res.redirect("/login");
   }
@@ -183,10 +177,14 @@ app.get("/register", (req, res) => {
 
 app.get("/verify", async (req, res) => {
   try {
-    const id = req.query.id;
-    const user = await User.findById(id);
+    const token = req.query.token;
+    if (typeof token !== "string" || !token) {
+      return res.redirect("/login?msg=Email+not+verified!!");
+    }
+    const user = await User.findOne({ verifyToken: token });
     if (user) {
       user.verified = true;
+      user.verifyToken = undefined;
       await user.save();
       return res.redirect("/login?msg=Email+verified+successfully!!");
     } else {
@@ -350,7 +348,7 @@ app.get("/remove/:id", async (req, res) => {
       await Request.deleteMany({doctorId:id});
       await Keypair.deleteOne({userId:id});
       await uploadFile.deleteMany({userId:id});
-      return res.render("adminDashboard",{msg:"Doctor deleted successfully!!",doctors:await User.find({isDoctor:true}),patients:await User.find({isDoctor:false})});
+      return res.render("admindashboard",{msg:"Doctor deleted successfully!!",doctors:await User.find({isDoctor:true}),patients:await User.find({isDoctor:false})});
     }else{
       const files = await uploadFile.find({ userId: id });
       files.forEach(async (file) => {
@@ -365,7 +363,7 @@ app.get("/remove/:id", async (req, res) => {
       await User.deleteOne({_id:id});
       await Request.deleteMany({patientId:id});
       await uploadFile.deleteMany({userId:id});
-      return res.render("adminDashboard",{msg:"Patient deleted successfully!!",doctors:await User.find({isDoctor:true}),patients:await User.find({isDoctor:false})});
+      return res.render("admindashboard",{msg:"Patient deleted successfully!!",doctors:await User.find({isDoctor:true}),patients:await User.find({isDoctor:false})});
     }
   } catch (error) {
     console.log(error);
@@ -405,10 +403,22 @@ app.get("/files/:filename", async (req, res) => {
       if (!file) {
         return res.redirect("/home?msg=File+not+found!!");
       }
-      const fileId = file._id;
       const fileOriginalName = file.fileOriginalName;
-      const fileOriginal = path.join(__dirname, `../uploads/${filename}`);
-      // console.log(fileOriginal);
+      const fileOriginal = path.join(UPLOAD_DIR, path.basename(filename));
+      // Integrity check: recompute SHA-256 and compare with the hash stored at upload time.
+      const check = await verifyStoredFile(fileOriginal, file.fileHash);
+      if (check.status === "missing") {
+        return res.redirect("/home?msg=File+not+found!!");
+      }
+      if (check.status === "tampered") {
+        console.error(`INTEGRITY FAILURE for ${filename}: expected ${check.expected}, got ${check.actual}`);
+        return res
+          .status(409)
+          .send("Integrity check failed: this file has been modified since it was uploaded, so the download was blocked.");
+      }
+      if (check.status === "ok") {
+        res.set("X-File-SHA256", check.hash);
+      }
       res.download(fileOriginal, fileOriginalName);
       return;
     }
@@ -498,6 +508,10 @@ app.post("/register", async (req, res) => {
     const cpassword = req.body.cpassword;
 
     if (/^[a-zA-Z ]+$/i.test(name)) {
+      if (typeof password !== "string" || password.length < MIN_PASSWORD_LENGTH) {
+        msg = `Password must be at least ${MIN_PASSWORD_LENGTH} characters!!`;
+        return res.render("register", { msg, name, email });
+      }
       if (password === cpassword) {
         const emailCheck = await User.findOne({ email });
         if (emailCheck) {
@@ -508,8 +522,9 @@ app.post("/register", async (req, res) => {
           const user = new User({
             name: name,
             email: email,
-            password: password,
+            password: await bcrypt.hash(password, BCRYPT_ROUNDS),
             verified: false,
+            verifyToken: generateToken(),
           });
           const userRegistered = await user.save();
           if (userRegistered) {
@@ -547,8 +562,12 @@ app.post("/changepassword", async (req, res) => {
     if (npassword === cnpassword) {
       const user = await User.findOne({ email });
       if (user) {
-        if (user.password === password) {
-          user.password = npassword;
+        if (await bcrypt.compare(password, user.password)) {
+          if (typeof npassword !== "string" || npassword.length < MIN_PASSWORD_LENGTH) {
+            msg = `Password must be at least ${MIN_PASSWORD_LENGTH} characters!!`;
+            return res.render("changepassword", { msg });
+          }
+          user.password = await bcrypt.hash(npassword, BCRYPT_ROUNDS);
           user.verified = true;
           await user.save();
           return res.render("login", {
@@ -563,6 +582,8 @@ app.post("/changepassword", async (req, res) => {
         return res.render("changepassword", { msg });
       }
     }
+    msg = "New password and confirmation do not match!!";
+    return res.render("changepassword", { msg });
   } catch (error) {
     console.log(error);
   }
@@ -570,7 +591,10 @@ app.post("/changepassword", async (req, res) => {
 
 app.post("/verifyOTP", async (req, res) => {
   try {
-    const otp = req.body.otp;
+    if (!req.session.user) {
+      return res.redirect("/login?msg=Please+login+to+continue!!");
+    }
+    const otp = String(req.body.otp || "").trim();
     const userOTP = await UserOTP.findOne({
       userId: req.session.user,
       otp: otp,
@@ -582,6 +606,13 @@ app.post("/verifyOTP", async (req, res) => {
       req.session.isDoctor = user.isDoctor;
       return res.redirect("/home?msg=Logged+in+successfully!!");
     } else {
+      req.session.otpAttempts = (req.session.otpAttempts || 0) + 1;
+      if (req.session.otpAttempts >= MAX_OTP_ATTEMPTS) {
+        await UserOTP.deleteMany({ userId: req.session.user });
+        return req.session.destroy(() => {
+          return res.redirect("/login?msg=Too+many+wrong+OTP+attempts,+please+login+again!!");
+        });
+      }
       msg = "Invalid OTP!!";
       return res.render("verifyOTP", { msg });
     }
@@ -597,9 +628,10 @@ app.post("/login", async (req, res) => {
     const checkEmail = await User.findOne({ email });
     if (checkEmail) {
       if (!checkEmail.isAdmin) {
-        if (checkEmail.password === password) {
+        if (await bcrypt.compare(password, checkEmail.password)) {
           if (checkEmail.verified) {
             req.session.isAuthenticated = false;
+            req.session.otpAttempts = 0;
             req.session.user = checkEmail._id;
             sendOTP(checkEmail, res);
             return res.redirect("/verifyOTP?msg=OTP+sent+to+your+email!!");
@@ -612,7 +644,7 @@ app.post("/login", async (req, res) => {
           return res.render("login", { msg });
         }
       } else {
-        if (checkEmail.password === password) {
+        if (await bcrypt.compare(password, checkEmail.password)) {
           req.session.isAuthenticated = true;
           req.session.user = checkEmail._id;
           req.session.isAdmin = true;
@@ -634,7 +666,7 @@ app.post("/login", async (req, res) => {
   }
 });
 
-app.post("/profile", async (req, res) => {
+app.post("/profile", requireLogin, async (req, res) => {
   try {
     const name = req.body.name;
     const mobileNumber = req.body.mobileNumber;
@@ -665,12 +697,12 @@ app.post("/profile", async (req, res) => {
   }
 });
 
-app.post("/adddoctor", async (req, res) => {
+app.post("/adddoctor", requireAdmin, async (req, res) => {
   try {
     const name = req.body.name;
     const mobileNumber = req.body.mobileNumber;
     const email = req.body.email;
-    const password = "Pa$$word";
+    const tempPassword = generateTempPassword();
     const emailCheck = await User.findOne({ email });
     if (emailCheck) {
       error = true;
@@ -680,7 +712,7 @@ app.post("/adddoctor", async (req, res) => {
       const user = new User({
         name: name,
         email: email,
-        password: password,
+        password: await bcrypt.hash(tempPassword, BCRYPT_ROUNDS),
         mobileNumber: mobileNumber,
         verified: false,
         isDoctor: true,
@@ -688,7 +720,7 @@ app.post("/adddoctor", async (req, res) => {
       const userRegistered = await user.save();
       if (userRegistered) {
         res.render("adddoctor", { msg: "Doctor added successfully!!" });
-        sendDoctorEmail(userRegistered);
+        sendDoctorEmail(userRegistered, tempPassword);
       }
     }
   } catch (error) {
@@ -696,24 +728,29 @@ app.post("/adddoctor", async (req, res) => {
   }
 });
 
-app.post("/upload", upload.single("file"), async (req, res) => {
+app.post("/upload", requireLogin, upload.single("file"), async (req, res) => {
   try {
     const fileOriginalName = req.file.originalname;
     const userId = new bson.ObjectId(req.session.user);
     const filename = req.file.filename;
+    const fileHash = await sha256File(req.file.path);
     const uploadfile = new uploadFile({
       fileName: filename,
       fileOriginalName: fileOriginalName,
       userId: userId,
+      fileHash: fileHash,
     });
     await uploadfile.save();
     return res.redirect("/upload?msg=File+uploaded+successfully!!");
   } catch (error) {
+    if (req.file) {
+      fs.rm(req.file.path, { force: true }, () => {});
+    }
     return res.redirect("/upload?msg=File+upload+failed!!");
   }
 });
 
-app.post("/generatekey", async (req, res) => {
+app.post("/generatekey", requireLogin, async (req, res) => {
   try {
     const userId = req.session.user;
     const passphrase = req.body.passphrase;
@@ -747,7 +784,7 @@ app.post("/generatekey", async (req, res) => {
   }
 });
 
-app.post("/accept", async (req, res) => {
+app.post("/accept", requireLogin, async (req, res) => {
   try {
     const user = await User.findById(req.session.user);
     if (!user.isDoctor) {
@@ -757,62 +794,66 @@ app.post("/accept", async (req, res) => {
       const patient = await User.findById(patientId);
       const doctor = await User.findOne({ email: doctorId });
       const files = await uploadFile.find({ userId: patientId });
+      if (!doctor || typeof password !== "string" || !password) {
+        return res.redirect("/acceptreq?msg=Doctor+not+found+or+password+missing!!");
+      }
       const keyPair = await Keypair.findOne({ userId: doctor._id });
+      if (!keyPair) {
+        return res.redirect("/acceptreq?msg=This+doctor+has+not+generated+a+key+yet!!");
+      }
+
+      // Integrity gate: never share a file that changed (or vanished) since it was uploaded.
+      const problems = [];
+      for (const file of files) {
+        const check = await verifyStoredFile(path.join(UPLOAD_DIR, file.fileName), file.fileHash);
+        if (check.status === "tampered" || check.status === "missing") {
+          problems.push(`${file.fileOriginalName || file.fileName} (${check.status})`);
+        }
+      }
+      if (problems.length) {
+        const warning = `Integrity check failed for: ${problems.join(", ")}. Nothing was shared.`;
+        return res.redirect("/acceptreq?msg=" + encodeURIComponent(warning));
+      }
 
       const zip = new Admzip();
 
       files.forEach((file) => {
-        const fileOriginal = path.join(
-          __dirname,
-          `../uploads/${file.fileName}`
-        );
+        const fileOriginal = path.join(UPLOAD_DIR, file.fileName);
         const fileOriginalName = file.fileOriginalName || file.fileName;
         zip.addLocalFile(fileOriginal, null, fileOriginalName);
       });
       const currentDate = moment().format("YYYY-MM-DD_HH-mm-ss");
       const zipFileName = `${patient.name}_${currentDate}.zip`;
-      const zipFilePath = path.join(__dirname, `../uploads/${zipFileName}`);
-      zip.writeZip(zipFilePath);
+      const inputZip = path.join(UPLOAD_DIR, zipFileName);
+      zip.writeZip(inputZip);
 
-      const inputZip = path.join(__dirname, `../uploads/${zipFileName}`);
       const pZipName = `${patient.name}_${currentDate}P.zip`;
       const filename = await generateRandomFilename(pZipName);
-      const outputZip = path.join(__dirname, `../uploads/${filename}`);
+      const outputZip = path.join(UPLOAD_DIR, filename);
 
-      const pythonProcess = spawn("python", [
-        "./public/password.py",
-        inputZip,
-        outputZip,
-        password,
-      ]);
-
-      pythonProcess.stdout.on("data", (data) => {
-        console.log(`Python stdout: ${data}`);
-      });
-
-      pythonProcess.stderr.on("data", (data) => {
-        console.error(`Python stderr: ${data}`);
-      });
-
-      pythonProcess.on("close", (code) => {
-        if (code === 0) {
-          console.log("Password-protected zip file created successfully.");
-          // Now you can update MongoDB or perform any other necessary actions
-        } else {
-          console.error(`Python process exited with code ${code}`);
-          res.status(500).send("Internal Server Error");
-        }
-      });
+      // Wait for the AES-encrypted zip to exist before recording it (previously the DB record
+      // was saved and the response sent while Python was still running).
+      try {
+        await encryptZip(inputZip, outputZip, password);
+      } catch (err) {
+        console.error(err.message);
+        fs.rmSync(inputZip, { force: true });
+        fs.rmSync(outputZip, { force: true });
+        return res
+          .status(500)
+          .send("Could not create the encrypted file. Check that Python 3 and pyzipper are installed (see README).");
+      }
+      const zipHash = await sha256File(outputZip);
 
       const uploadzip = new uploadFile({
         fileName: filename,
         fileOriginalName: pZipName,
         userId: doctor._id,
+        fileHash: zipHash,
       });
       await uploadzip.save();
 
       const fileId = uploadzip._id;
-      console.log(password);
       const encryptedPassword = encryptWithPublicKey(
         password,
         keyPair.publicKey
@@ -844,6 +885,9 @@ app.post("/accept", async (req, res) => {
     }
   } catch (error) {
     console.log(error);
+    if (!res.headersSent) {
+      return res.status(500).send("Something went wrong!!");
+    }
   }
 });
 
@@ -859,15 +903,18 @@ app.get("/logout", (req, res) => {
 
 //Routes End
 
-app.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}\nhttp://localhost:${PORT}/`);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}\nhttp://localhost:${PORT}/`);
+  });
+}
+module.exports = app;
 
 const sendOTP = async ({ _id, email }, res) => {
   try {
-    const otp = `${Math.floor(1000 + Math.random() * 9000)}`;
+    const otp = generateOtp();
     const mailOptions = {
-      from: dotenv.config().parsed.EMAIL,
+      from: process.env.EMAIL,
       to: email,
       subject: "Verify your email!",
       html: `<h4>OTP: ${otp}</h4>`,
@@ -876,7 +923,7 @@ const sendOTP = async ({ _id, email }, res) => {
       if (error) {
         console.log(error);
       } else {
-        console.log(`Email sent: ${otp} ${info.response}`);
+        console.log(`OTP email sent: ${info.response}`);
         const userOTP = new UserOTP({
           userId: _id,
           otp,
@@ -892,10 +939,10 @@ const sendOTP = async ({ _id, email }, res) => {
 const sendVerifyEmail = async (user) => {
   try {
     const mailOptions = {
-      from: dotenv.config().parsed.EMAIL,
+      from: process.env.EMAIL,
       to: user.email,
       subject: "Verify your email!",
-      html: `<h4>Click <a href="http://localhost:3000/verify?id=${user._id}">here</a> to verify your email</h4>`,
+      html: `<h4>Click <a href="http://localhost:3000/verify?token=${user.verifyToken}">here</a> to verify your email</h4>`,
     };
     transporter.sendMail(mailOptions, function (error, info) {
       if (error) {
@@ -909,13 +956,13 @@ const sendVerifyEmail = async (user) => {
   }
 };
 
-const sendDoctorEmail = async (user) => {
+const sendDoctorEmail = async (user, tempPassword) => {
   try {
     const mailOptions = {
-      from: dotenv.config().parsed.EMAIL,
+      from: process.env.EMAIL,
       to: user.email,
       subject: "Verify your email!",
-      html: `<p>Hello ${user.name},<br><br>Change your password to activate and get verified!!<br>Link: http://localhost:3000/changepassword<br>Email: ${user.email}<br>Password: Pa$$word<br></p>`,
+      html: `<p>Hello ${user.name},<br><br>Change your password to activate and get verified!!<br>Link: http://localhost:3000/changepassword<br>Email: ${user.email}<br>Temporary password: ${tempPassword}<br></p>`,
     };
     transporter.sendMail(mailOptions, function (error, info) {
       if (error) {
@@ -927,6 +974,26 @@ const sendDoctorEmail = async (user) => {
   } catch (error) {
     console.log(error);
   }
+};
+
+// Runs scripts/zip_encrypt.py. The password goes in an environment variable, not on the command line.
+const encryptZip = (inputZip, outputZip, password) => {
+  return new Promise((resolve, reject) => {
+    const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+    const proc = spawn(python, [path.join(__dirname, "../scripts/zip_encrypt.py"), inputZip, outputZip], {
+      env: { ...process.env, ZIP_PASSWORD: password },
+    });
+    let stderr = "";
+    proc.stderr.on("data", (d) => (stderr += d));
+    proc.on("error", reject); // e.g. the python executable was not found
+    proc.on("close", (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`zip_encrypt.py exited with code ${code}: ${stderr.trim()}`));
+      }
+    });
+  });
 };
 
 const generateRandomFilename = (previousFilename) => {
