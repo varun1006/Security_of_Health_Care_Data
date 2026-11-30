@@ -1,0 +1,8 @@
+node_modules/
+.env
+uploads/*
+!uploads/.gitkeep
+.DS_Store
+.idea/
+.vscode/
+__pycache__/
