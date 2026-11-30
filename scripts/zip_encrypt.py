@@ -20,12 +20,11 @@ def set_password_for_existing_zip(input_zip, output_zip, password):
         print(f"Error deleting original file {input_zip}: {e}")
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
-        print("Usage: python script.py input_zip output_zip password")
+    # The password is read from the ZIP_PASSWORD environment variable so it never appears
+    # in the process list (command-line arguments are visible to other users via `ps`).
+    password = os.environ.get("ZIP_PASSWORD")
+    if len(sys.argv) != 3 or not password:
+        print("Usage: ZIP_PASSWORD=... python zip_encrypt.py input_zip output_zip")
         sys.exit(1)
 
-    input_zip = sys.argv[1]
-    output_zip = sys.argv[2]
-    password = sys.argv[3]
-
-    set_password_for_existing_zip(input_zip, output_zip, password)
+    set_password_for_existing_zip(sys.argv[1], sys.argv[2], password)
